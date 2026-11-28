@@ -93,8 +93,8 @@ and (v1.1) broken `@string`/`@color`/`@drawable` references in layouts (AF110).
 
 ## Android app
 
-The IDE also ships as a real Android app — source in [`android-app/`](android-app/),
-APK attached to the v1.2.0 release. Pure Android framework, zero dependencies,
+The IDE also ships as a real Android app — source in [`android-app/`](android-app/).
+Pure Android framework, zero dependencies,
 fully offline, no permissions: project manager with in-app scaffolding (same
 templates and matrix as the engine), a syntax-highlighting editor, the AF101–AF110
 lint running on-device, a project indexer, a layout designer with native preview,

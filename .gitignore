@@ -4,3 +4,4 @@ build-demo/
 PUBLISH.md
 *.apk
 *.idsig
+tools/

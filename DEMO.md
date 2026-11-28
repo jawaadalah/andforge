@@ -53,3 +53,50 @@ $ python3 selftest.py
 (includes the same real signed-APK build, seeded lint failures AF101–AF108,
 logcat crash-frame -> source-file hints, and scaffold checks for both
 Java and Kotlin projects.)
+
+---
+
+# AndForge v1.1 — closing the gaps (same day, real runs)
+
+Toolchains detected by `andforge doctor` on this machine: kotlinc 2.4.21
+(JetBrains, Nov 2026) and Android NDK r27c LTS — both [OK] alongside JDK 17.
+
+## Kotlin fast build
+```
+$ andforge new /tmp/afkt --name hellokt --package com.andforge.hellokt --lang kotlin
+$ time andforge build /tmp/afkt
+APK 2,584,979 bytes, verified=True
+steps: aapt2-compile, aapt2-link, kotlinc, javac, d8, zipalign, apksigner-sign
+real 0m41.496s   (cold kotlinc, no daemon; the APK includes the Kotlin stdlib)
+```
+
+## JNI / NDK build (C, 3 ABIs)
+```
+$ andforge build /tmp/afjni     (jni/hello.c + andforge-native.json {"lib": "hello"})
+APK 29,287 bytes, verified=True
+native files: lib/arm64-v8a/libhello.so, lib/armeabi-v7a/libhello.so, lib/x86_64/libhello.so
+```
+The selftest additionally reads the arm64 .so back out of the APK and asserts
+its ELF header and e_machine == AArch64 (183).
+
+## Local dependencies
+Covered end-to-end in the selftest: a project calling into a `greeter.jar` and
+an `aarlib.aar` (with its own resources + package) from `app/libs/` builds and
+verifies; the build report lists jars=2 (incl. the AAR's classes.jar), aars=[aarlib.aar].
+
+## UI designer
+```
+$ andforge design examples/hello --spec spec.json --out-name activity_main
+Layout written: examples/hello/app/src/main/res/layout/activity_main.xml
+$ andforge design examples/hello --layout activity_main
+Preview: preview-activity_main.svg  boxes=4  height_dp=179.2  missing_refs=[]
+```
+The generated layout and its SVG preview are committed under examples/hello/.
+A layout referencing @string/does_not_exist is reported by the designer and
+flagged as lint error AF110.
+
+## Selftest v1.1
+```
+$ python3 selftest.py
+53 passed, 0 failed
+```

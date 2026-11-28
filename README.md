@@ -3,7 +3,7 @@
   <h1>AndForge</h1>
   <p><b>The lean, modern Android IDE engine — scaffold, check, analyze and build real APKs from a phone, a terminal, or anywhere Python runs.</b></p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.0.0-0A1931?style=for-the-badge&labelColor=FF7A00" alt="version">
+    <img src="https://img.shields.io/badge/version-1.1.0-0A1931?style=for-the-badge&labelColor=FF7A00" alt="version">
     <img src="https://img.shields.io/badge/python-3.9+-0A1931?style=for-the-badge&labelColor=FF7A00" alt="python">
     <img src="https://img.shields.io/badge/license-MIT-0A1931?style=for-the-badge&labelColor=FF7A00" alt="license">
     <img src="https://img.shields.io/badge/By-Kontenlaris_Studio-0A1931?style=for-the-badge&labelColor=FF7A00" alt="by">
@@ -28,6 +28,9 @@ AndForge is the same idea, rebuilt with the opposite discipline:
   pipeline for dependency-free apps that produces a signed APK in seconds.
 - **Intelligence without a language server.** A deterministic project indexer,
   lint rules and logcat triage that map crash frames back to your own files.
+- **Kotlin, dependencies, native — in the fast path too (v1.1).** kotlinc builds,
+  local `.jar`/`.aar` libraries from `app/libs`, JNI C/C++ compiled per ABI with
+  the NDK, and a UI designer that generates layouts and renders SVG previews.
 - **Proven, not promised.** The selftest builds a real, signed, verified APK.
 
 ## Modern matrix (vs. where AndroidIDE froze)
@@ -50,7 +53,9 @@ python3 andforge.py doctor                                               # is th
 python3 andforge.py check myapp                                          # lint: AF101–AF109
 python3 andforge.py index myapp                                          # classes, methods, activities, LOC
 python3 andforge.py logcat logcat.txt --project myapp                    # triage + source hints
-python3 andforge.py build myapp                                          # fast path -> signed APK
+python3 andforge.py build myapp                                          # fast path -> signed APK (Java, Kotlin, deps, JNI)
+python3 andforge.py design myapp --spec ui.json --out-name activity_main  # UI designer: generate a layout
+python3 andforge.py design myapp --layout activity_main                   # UI designer: SVG preview + ref check
 python3 andforge.py build myapp --gradle                                 # full Gradle build
 python3 andforge.py versions                                             # the modern matrix, as JSON
 python3 andforge.py clean myapp                                          # remove build/ safely
@@ -60,26 +65,37 @@ Every command supports `--json` for scripting and agents.
 
 ### The fast build path
 
-For dependency-free Java projects AndForge runs the direct pipeline —
-`aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner` — with the
-newest installed platform/build-tools, an auto-generated debug keystore, and
-`apksigner verify` on the result. Modern manifests carry no `package`
-attribute (the Gradle namespace does), so the linker works on a temporary
-manifest copy with the namespace and version injected; your files are never
-modified. Demo: a signed APK in **5.6 s** — see [DEMO.md](DEMO.md).
+AndForge runs the direct pipeline —
+`aapt2 compile → aapt2 link → javac/kotlinc → d8 → zipalign → apksigner` —
+with the newest installed platform/build-tools, an auto-generated debug
+keystore, and `apksigner verify` on the result. Modern manifests carry no
+`package` attribute (the Gradle namespace does), so the linker works on a
+temporary manifest copy with the namespace and version injected; your files
+are never modified. Demo: a signed Java APK in **5.6 s** — see [DEMO.md](DEMO.md).
+
+Since v1.1 the fast path also handles:
+
+- **Kotlin** projects via the real `kotlinc` (stdlib dexed in automatically).
+- **Local dependencies**: every `.jar` and `.aar` in `app/libs/` — AAR resources
+  are compiled and linked, library R packages generated, assets merged, and
+  bundled `jni/` .so files packaged.
+- **Native code**: C/C++ under `app/src/main/jni/` (or `cpp/`) is compiled with
+  the NDK for `arm64-v8a`, `armeabi-v7a` and `x86_64` and packaged page-aligned.
+  Name the library in `jni/andforge-native.json` (`{"lib": "hello"}`).
 
 ### Lint rules (deterministic, AF1xx)
 
 Missing/unparsable manifest, no launcher activity, targetSdk/compileSdk below
 the modern floor, missing namespace, outdated AGP, outdated Gradle wrapper,
-legacy `kotlin-android` plugin (AGP 9 has Kotlin built in), and missing sources.
+legacy `kotlin-android` plugin (AGP 9 has Kotlin built in), missing sources,
+and (v1.1) broken `@string`/`@color`/`@drawable` references in layouts (AF110).
 
 ## Quick start
 
 ```bash
 git clone https://github.com/jawaadalah/andforge
 cd andforge
-python3 selftest.py        # 38 checks, incl. a real signed-APK build
+python3 selftest.py        # 53 checks, incl. real signed-APK builds (Java, Kotlin, deps, JNI)
 python3 andforge.py doctor
 python3 andforge.py new hello --name hello --package com.example.hello
 python3 andforge.py build hello
@@ -92,8 +108,8 @@ commands — that is the whole point.
 ## Layout
 
 ```
-andforge.py    the engine (scaffold, doctor, lint, index, logcat, build, clean)
-selftest.py    38 checks, including a real signed-APK build
+andforge.py    the engine (scaffold, doctor, lint, index, logcat, build, design, clean)
+selftest.py    53 checks, including real signed-APK builds (Java/Kotlin/deps/JNI)
 DESIGN.md      name rationale + the anti-over-scope design
 DEMO.md        a real recorded run (scaffold -> lint -> build -> verify)
 examples/hello a complete scaffolded project, ready to build
@@ -102,12 +118,14 @@ assets/logo.png
 
 ## Honest limitations
 
-- The fast path builds dependency-free **Java** projects. Kotlin and
-  dependency-heavy projects use the Gradle path (needs network for the
-  wrapper/dependencies, like any Gradle build).
-- No NDK/native builds and no visual UI designer in v1.0 — deliberately.
-  AndroidIDE tried to do everything at once; AndForge does the core loop
-  completely and verifiably instead.
+- The fast path resolves **local** dependencies (`app/libs/*.jar|*.aar`).
+  Downloading remote Maven dependencies is what the Gradle path is for
+  (it needs network, like any Gradle build).
+- The UI designer generates layouts from a declarative spec and renders a
+  schematic SVG preview with reference validation — it is not a pixel-perfect
+  renderer and not a drag-and-drop canvas.
+- A cold `kotlinc` run is slow (tens of seconds; it is a full compiler with no
+  daemon here). Java fast builds stay in the seconds range.
 - The Gradle path requires the modern matrix (AGP 9.5 needs Gradle 9.6+,
   JDK 17); `doctor` and `check` tell you exactly what is missing.
 

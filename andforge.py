@@ -19,7 +19,7 @@ import argparse, json, os, re, shutil, subprocess, sys, time, zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Modern toolchain matrix, researched 2026-11-28 from the official
 # AGP 9.5.0 release notes (developer.android.com).
@@ -239,6 +239,10 @@ def doctor():
     add("build_tools", bool(btools), f"build-tools={btools}", f"Install SDK Build Tools {MATRIX['build_tools']}")
     add("gradle", shutil.which("gradle") is not None, f"gradle={shutil.which('gradle')}",
         "Optional: projects carry their own wrapper (gradlew)")
+    kc = find_kotlinc()
+    add("kotlinc", kc is not None, f"kotlinc={kc}", "Install the Kotlin compiler (only needed for Kotlin fast builds)")
+    ndk = find_ndk(sdk)
+    add("ndk", ndk is not None, f"ndk={ndk}", "Install an Android NDK (only needed for JNI/native builds)")
     ready_fast = all(c["ok"] for c in checks if c["id"] in ("jdk", "sdk", "build_tools"))
     return {"matrix": MATRIX, "checks": checks, "fast_build_ready": ready_fast,
             "gradle_build_ready": ready_fast and java_major is not None}
@@ -319,6 +323,15 @@ def lint(root):
     if re.search(r"org\.jetbrains\.kotlin\.android|id\(\s*[\"']kotlin-android[\"']|kotlin\(\s*[\"']android[\"']", text_all):
         add("AF108", "warning", "Legacy kotlin-android plugin found; AGP 9 has Kotlin built in",
             "Remove the kotlin-android plugin (keep kapt/KSP handling if you use them)")
+    svals, cvals, dvals = _res_values(root)
+    for lay in sorted(root.rglob("*.xml")):
+        if "layout" not in lay.parent.name or "build" in lay.parts:
+            continue
+        for kind, rname in sorted(set(re.findall(r"@(string|color|drawable|mipmap)/([\w.]+)", lay.read_text(encoding="utf-8", errors="ignore")))):
+            pool = svals if kind == "string" else cvals if kind == "color" else dvals
+            if rname not in pool:
+                add("AF110", "error", f"{lay.name} references missing @{kind}/{rname}",
+                    "Define the resource or fix the reference")
     srcs = [p for p in root.rglob("*") if p.suffix in (".java", ".kt") and "build" not in p.parts]
     if not srcs:
         add("AF109", "error", "No Java/Kotlin sources found", "Add sources under app/src/main/java")
@@ -409,6 +422,79 @@ def _find_keystore(work):
                        capture_output=True, text=True)
     return ks if p.returncode == 0 and ks.is_file() else None
 
+# ---------------------------------------------------------------- build v1.1
+def find_kotlinc():
+    cands = []
+    if os.environ.get("ANFORGE_KOTLINC"):
+        cands.append(Path(os.environ["ANFORGE_KOTLINC"]))
+    w = shutil.which("kotlinc")
+    if w:
+        cands.append(Path(w))
+    cands.append(Path(__file__).parent / "tools/kotlinc/bin/kotlinc")
+    for c in cands:
+        if c and Path(c).is_file():
+            return Path(c)
+    return None
+
+def find_ndk(sdk=None):
+    cands = []
+    for env in ("ANDROID_NDK_HOME", "NDK_HOME"):
+        if os.environ.get(env):
+            cands.append(Path(os.environ[env]))
+    if sdk:
+        ndk_root = Path(sdk) / "ndk"
+        vs = _versions_in(ndk_root)
+        if vs:
+            cands.append(ndk_root / vs[0])
+        cands.append(Path(sdk) / "ndk-bundle")
+    cands.append(Path(__file__).parent / "tools/ndk")
+    for c in cands:
+        if c and (Path(c) / "toolchains/llvm/prebuilt").is_dir():
+            return Path(c)
+    return None
+
+ABI_TARGETS = {
+    "arm64-v8a": "aarch64-linux-android",
+    "armeabi-v7a": "armv7a-linux-android",
+    "x86_64": "x86_64-linux-android",
+    "x86": "i686-linux-android",
+}
+
+def _collect_deps(app_dir, work):
+    """Local dependencies from app/libs: .jar (classpath+dex) and .aar
+    (classes.jar + compiled res + extra R package + assets + jni libs)."""
+    libs = app_dir / "libs"
+    jars, aars, aar_res_zips, extra_pkgs, aar_jni = [], [], [], [], {}
+    assets_dirs = []
+    if libs.is_dir():
+        for f in sorted(libs.iterdir()):
+            if f.suffix == ".jar":
+                jars.append(f)
+            elif f.suffix == ".aar":
+                aars.append(f)
+                dest = work / "deps" / f.stem
+                dest.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(f) as z:
+                    z.extractall(dest)
+                if (dest / "classes.jar").is_file():
+                    jars.append(dest / "classes.jar")
+                am = dest / "AndroidManifest.xml"
+                if am.is_file():
+                    try:
+                        pkg = ET.parse(am).getroot().get("package")
+                        if pkg:
+                            extra_pkgs.append(pkg)
+                    except ET.ParseError:
+                        pass
+                if (dest / "assets").is_dir():
+                    assets_dirs.append(dest / "assets")
+                jni = dest / "jni"
+                if jni.is_dir():
+                    for so in jni.rglob("*.so"):
+                        aar_jni.setdefault(so.parent.name, []).append(so)
+    return {"jars": jars, "aars": aars, "extra_packages": extra_pkgs,
+            "assets_dirs": assets_dirs, "aar_jni": aar_jni}
+
 def build_fast(root, out_apk=None):
     root = Path(root).resolve()
     sdk = find_sdk()
@@ -426,14 +512,13 @@ def build_fast(root, out_apk=None):
     mpath, manifest = _parse_manifest(root)
     if manifest is None:
         raise SystemExit("error: no valid AndroidManifest.xml")
-    app_dir = mpath.parent
-    while app_dir.name != "main" and app_dir.parent != app_dir:
-        app_dir = app_dir.parent
-    src_root = app_dir  # .../src/main
-    java_dirs = [p for p in src_root.rglob("*.java")]
-    if not java_dirs:
-        raise SystemExit("error: fast path needs Java sources (use --gradle for Kotlin projects)")
-    res_dir = src_root / "res"
+    src_main = mpath.parent
+    app_dir = src_main.parent.parent  # app/ (parent of src)
+    java_srcs = sorted(src_main.rglob("*.java"))
+    kt_srcs = sorted(src_main.rglob("*.kt"))
+    if not java_srcs and not kt_srcs:
+        raise SystemExit("error: no Java/Kotlin sources found")
+    res_dir = src_main / "res"
     work = root / "build/andforge"
     if work.exists():
         shutil.rmtree(work)
@@ -446,9 +531,11 @@ def build_fast(root, out_apk=None):
         if r["code"] != 0:
             raise SystemExit(f"error: step {name} failed\n{r['stderr'] or r['stdout']}")
         return r
-    # Modern manifests carry no package attribute (the Gradle namespace does).
-    # aapt2 still needs one, so link against a temporary copy with the
-    # namespace injected; the project's own manifest is never touched.
+
+    deps = _collect_deps(app_dir, work)
+    dep_cp = os.pathsep.join(str(j) for j in deps["jars"])
+
+    # --- resources: app + AAR libraries
     link_manifest = mpath
     if not manifest.get("package"):
         ns = None
@@ -465,24 +552,114 @@ def build_fast(root, out_apk=None):
         raw = re.sub(r"<manifest\b", f"<manifest{inject}", raw, count=1)
         link_manifest = work / "AndroidManifest.xml"
         link_manifest.write_text(raw, encoding="utf-8")
-    compiled_res = None
+    res_inputs = []
     if res_dir.is_dir():
-        compiled_res = work / "res.zip"
-        step("aapt2-compile", [bt / "aapt2", "compile", "--dir", res_dir, "-o", compiled_res])
+        step("aapt2-compile", [bt / "aapt2", "compile", "--dir", res_dir, "-o", work / "res.zip"])
+        res_inputs.append(work / "res.zip")
+    for aar in deps["aars"]:
+        ares = work / "deps" / aar.stem / "res"
+        if ares.is_dir() and any(ares.iterdir()):
+            outz = work / f"res-{aar.stem}.zip"
+            step(f"aapt2-compile-{aar.stem}", [bt / "aapt2", "compile", "--dir", ares, "-o", outz])
+            res_inputs.append(outz)
+    merged_assets = None
+    asset_sources = [d for d in deps["assets_dirs"]]
+    if (src_main / "assets").is_dir():
+        asset_sources.append(src_main / "assets")
+    if asset_sources:
+        merged_assets = work / "assets-merged"
+        for d in asset_sources:
+            for f in d.rglob("*"):
+                if f.is_file():
+                    t = merged_assets / f.relative_to(d)
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, t)
     link_cmd = [bt / "aapt2", "link", "-I", android_jar, "--manifest", link_manifest,
-                "--java", work / "gen", "-o", work / "unsigned.apk"]
-    if compiled_res:
-        link_cmd.append(compiled_res)
+                "--java", work / "gen", "-o", work / "unsigned.apk", "--auto-add-overlay"]
+    if deps["extra_packages"]:
+        link_cmd += ["--extra-packages", ":".join(deps["extra_packages"])]
+    if merged_assets:
+        link_cmd += ["-A", merged_assets]
+    link_cmd += res_inputs
     step("aapt2-link", link_cmd)
-    sources = [str(p) for p in java_dirs] + [str(p) for p in (work / "gen").rglob("*.java")]
-    step("javac", [javac, "-encoding", "UTF-8", "--release", "11",
-                   "-classpath", android_jar, "-d", work / "classes"] + sources)
-    class_files = [str(p) for p in (work / "classes").rglob("*.class")]
+
+    # --- code: Kotlin (kotlinc) and/or Java (javac)
+    gen_srcs = [str(p) for p in (work / "gen").rglob("*.java")]
+    classpath = os.pathsep.join(x for x in [str(android_jar), dep_cp] if x)
+    kotlin_stdlib = None
+    if kt_srcs:
+        kotlinc = find_kotlinc()
+        if not kotlinc:
+            raise SystemExit("error: Kotlin sources found but kotlinc is not installed "
+                             "(set ANFORGE_KOTLINC or install the Kotlin compiler)")
+        stdlib = kotlinc.parent.parent / "lib/kotlin-stdlib.jar"
+        kotlin_stdlib = stdlib if stdlib.is_file() else None
+        all_srcs = [str(p) for p in kt_srcs] + [str(p) for p in java_srcs]
+        step("kotlinc", [kotlinc, "-classpath", classpath, "-d", work / "classes"] + all_srcs)
+    if java_srcs or gen_srcs:
+        cp2 = os.pathsep.join(x for x in [str(work / "classes"), classpath] if x)
+        step("javac", [javac, "-encoding", "UTF-8", "--release", "11",
+                       "-classpath", cp2, "-d", work / "classes"] +
+             [str(p) for p in java_srcs] + gen_srcs)
+    dex_inputs = [str(p) for p in (work / "classes").rglob("*.class")]
+    dex_jars = [str(j) for j in deps["jars"]]
+    if kotlin_stdlib:
+        dex_jars.append(str(kotlin_stdlib))
     step("d8", [bt / "d8", "--min-api", str(MATRIX["min_sdk"]), "--lib", android_jar,
-                "--output", work / "dex"] + class_files)
+                "--output", work / "dex"] + dex_inputs + dex_jars)
+
+    # --- native: JNI sources via the NDK, plus .so shipped inside AARs
+    native = {"lib": None, "abis": [], "files": []}
+    so_files = {}  # abi -> [Path]
+    for abi, sos in deps["aar_jni"].items():
+        so_files.setdefault(abi, []).extend(sos)
+    native_srcs = []
+    for d in (src_main / "jni", src_main / "cpp"):
+        if d.is_dir():
+            native_srcs += [p for p in d.rglob("*") if p.suffix in (".c", ".cc", ".cpp", ".cxx")]
+    if native_srcs:
+        ndk = find_ndk(sdk)
+        if not ndk:
+            raise SystemExit("error: JNI sources found but no Android NDK installed "
+                             "(set ANDROID_NDK_HOME or install sdk/ndk)")
+        cfg = src_main / "jni/andforge-native.json"
+        libname = "native-lib"
+        if cfg.is_file():
+            try:
+                libname = json.loads(cfg.read_text(encoding="utf-8")).get("lib", libname)
+            except Exception:
+                pass
+        abis = [a.strip() for a in os.environ.get("ANDFORGE_ABIS", "arm64-v8a,armeabi-v7a,x86_64").split(",") if a.strip()]
+        prebuilt = next((ndk / "toolchains/llvm/prebuilt").iterdir(), None)
+        api = MATRIX["min_sdk"]
+        for abi in abis:
+            target = ABI_TARGETS[abi]
+            is_cpp = any(p.suffix in (".cc", ".cpp", ".cxx") for p in native_srcs)
+            wrapper = prebuilt / "bin" / f"{target}{api}-{'clang++' if is_cpp else 'clang'}"
+            if wrapper.is_file():
+                cc = [str(wrapper)]
+            else:
+                cc = [str(prebuilt / "bin" / ("clang++" if is_cpp else "clang")),
+                      f"--target={target}{api}"]
+            out_so = work / "native" / abi / f"lib{libname}.so"
+            out_so.parent.mkdir(parents=True, exist_ok=True)
+            cmd = cc + ["-shared", "-fPIC", "-O2", "-o", out_so] + [str(p) for p in native_srcs] + ["-llog"]
+            if is_cpp:
+                cmd.append("-static-libstdc++")
+            step(f"ndk-{abi}", cmd)
+            so_files.setdefault(abi, []).append(out_so)
+            native["abis"].append(abi)
+        native["lib"] = libname
+
+    # --- package: dex + native libs (stored, page-aligned by zipalign -p)
     with zipfile.ZipFile(work / "unsigned.apk", "a") as z:
         z.write(work / "dex/classes.dex", "classes.dex")
-    step("zipalign", [bt / "zipalign", "-f", "4", work / "unsigned.apk", work / "aligned.apk"])
+        for abi, sos in sorted(so_files.items()):
+            for so in sos:
+                arc = f"lib/{abi}/{so.name}"
+                z.write(so, arc, compress_type=zipfile.ZIP_STORED)
+                native["files"].append(arc)
+    step("zipalign", [bt / "zipalign", "-p", "-f", "4", work / "unsigned.apk", work / "aligned.apk"])
     ks = _find_keystore(work)
     if not ks:
         raise SystemExit("error: could not create debug keystore")
@@ -495,8 +672,11 @@ def build_fast(root, out_apk=None):
         names = z.namelist()
     return {"apk": str(final), "size_bytes": final.stat().st_size,
             "build_tools": bt_ver, "platform": plat, "steps": steps,
-            "signed_and_verified": v["code"] == 0,
-            "zip_entries": names}
+            "signed_and_verified": v["code"] == 0, "zip_entries": names,
+            "languages": {"java": len(java_srcs), "kotlin": len(kt_srcs)},
+            "deps": {"jars": [str(j) for j in deps["jars"]],
+                     "aars": [a.name for a in deps["aars"]]},
+            "native": native}
 
 def build_gradle(root):
     root = Path(root)
@@ -518,6 +698,158 @@ def clean(root):
         shutil.rmtree(target)
     return {"project": str(root), "removed_build_dir": removed}
 
+# ---------------------------------------------------------------- UI designer
+def _res_values(root):
+    """Collect @string/@color values and @drawable/@mipmap names from res/."""
+    strings, colors, drawables = {}, {}, set()
+    for base in Path(root).rglob("res"):
+        for vf in (base / "values").glob("*.xml") if (base / "values").is_dir() else []:
+            try:
+                r = ET.parse(vf).getroot()
+            except ET.ParseError:
+                continue
+            for el in r:
+                if el.tag == "string":
+                    strings[el.get("name")] = el.text or ""
+                elif el.tag == "color":
+                    colors[el.get("name")] = el.text or ""
+        for kind in ("drawable", "mipmap"):
+            d = base / kind
+            if d.is_dir():
+                for f in d.iterdir():
+                    drawables.add(f.stem)
+            for d2 in base.glob(kind + "-*"):
+                if d2.is_dir():
+                    for f in d2.iterdir():
+                        drawables.add(f.stem)
+    return strings, colors, drawables
+
+def _resolve(ref, strings, colors):
+    if ref is None:
+        return None
+    if ref.startswith("@string/"):
+        return strings.get(ref[8:], ref)
+    if ref.startswith("@color/"):
+        return colors.get(ref[7:], "#888888")
+    return ref
+
+def design_generate(spec, out_name):
+    """Generate an Android layout XML from a small declarative JSON spec."""
+    def esc(s):
+        return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace('"', "&quot;"))
+    def emit(node, indent):
+        t = node.get("type", "TextView")
+        pad = "    " * indent
+        attrs = []
+        if indent == 0:
+            attrs.append('xmlns:android="http://schemas.android.com/apk/res/android"')
+        if t == "LinearLayout":
+            attrs.append(f'android:orientation="{node.get("orientation", "vertical")}"')
+        w = node.get("width", "match_parent" if t in ("LinearLayout", "EditText", "Button") else "wrap_content")
+        h = node.get("height", "match_parent" if t == "LinearLayout" and indent == 0 else "wrap_content")
+        attrs.append(f'android:layout_width="{w}"')
+        attrs.append(f'android:layout_height="{h}"')
+        if node.get("text") is not None:
+            attrs.append(f'android:text="{esc(node["text"])}"')
+        if node.get("hint") is not None:
+            attrs.append(f'android:hint="{esc(node["hint"])}"')
+        if node.get("textSize"):
+            attrs.append(f'android:textSize="{node["textSize"]}sp"')
+        if node.get("padding"):
+            attrs.append(f'android:padding="{node["padding"]}dp"')
+        if node.get("background"):
+            attrs.append(f'android:background="{esc(node["background"])}"')
+        if node.get("id"):
+            attrs.append(f'android:id="@+id/{node["id"]}"')
+        children = node.get("children") or []
+        if children:
+            inner = "\n".join(emit(c, indent + 1) for c in children)
+            return f"{pad}<{t}\n{pad}    " + f"\n{pad}    ".join(attrs) + f">\n{inner}\n{pad}</{t}>"
+        return f"{pad}<{t}\n{pad}    " + f"\n{pad}    ".join(attrs) + " />"
+    root_node = {"type": "LinearLayout", "orientation": spec.get("orientation", "vertical"),
+                 "padding": spec.get("padding", 16), "children": spec.get("children", [])}
+    xml = '<?xml version="1.0" encoding="utf-8"?>\n' + emit(root_node, 0) + "\n"
+    return xml
+
+WIDGET_H = {"TextView": 30, "Button": 52, "EditText": 60, "ImageView": 120,
+            "CheckBox": 36, "Switch": 36, "ProgressBar": 24, "Space": 16}
+def design_preview(root, layout_name):
+    """Render a layout XML to a deterministic SVG preview (360dp wide)."""
+    root = Path(root)
+    hits = list(root.rglob(f"res/layout/{layout_name}.xml")) or list(root.rglob(f"res/layout*/{layout_name}.xml"))
+    if not hits:
+        raise SystemExit(f"error: layout '{layout_name}' not found under any res/layout folder")
+    tree = ET.parse(hits[0]).getroot()
+    strings, colors, _ = _res_values(root)
+    scale = 2.0
+    W = 360
+    boxes = []
+    def dp(v, default=None):
+        if v is None:
+            return default
+        m = re.match(r"([\d.]+)dp", str(v))
+        return float(m.group(1)) if m else default
+    def layout(node, x, y, w):
+        tag = node.tag.split("}")[-1]
+        pad = dp(node.get(NS + "padding"), 0) or 0
+        text = _resolve(node.get(NS + "text"), strings, colors)
+        hint = _resolve(node.get(NS + "hint"), strings, colors)
+        bg = _resolve(node.get(NS + "background"), strings, colors)
+        kids = list(node)
+        if tag == "LinearLayout" and kids:
+            horiz = node.get(NS + "orientation") == "horizontal"
+            cx, cy = x + pad, y + pad
+            if horiz:
+                kw = (w - 2 * pad) / len(kids)
+                hs = [layout(k, cx + i * kw, cy, kw) for i, k in enumerate(kids)]
+                hh = max(hs) + 2 * pad
+            else:
+                hh = 2 * pad
+                for k in kids:
+                    hh += layout(k, cx, cy + hh - 2 * pad, w - 2 * pad)
+            boxes.append({"tag": tag, "x": x, "y": y, "w": w, "h": hh, "bg": bg, "text": None})
+            return hh
+        hh = dp(node.get(NS + "layout_height"), None)
+        if hh is None:
+            hh = WIDGET_H.get(tag, 36)
+            if tag == "TextView" and node.get(NS + "textSize"):
+                m = re.match(r"([\d.]+)sp", node.get(NS + "textSize"))
+                if m:
+                    hh = max(hh, float(m.group(1)) * 1.6)
+        fill = bg if (bg and bg.startswith("#")) else ("#E8EAF6" if tag in ("Button", "EditText") else None)
+        boxes.append({"tag": tag, "x": x, "y": y, "w": w, "h": hh, "bg": fill,
+                      "text": text or hint})
+        cy = y + hh
+        for k in kids:
+            cy += layout(k, x + pad, cy, w - 2 * pad)
+        return max(hh, cy - y)
+    total_h = layout(tree, 0, 0, W)
+    def esc(s):
+        return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{int(W*scale)}" '
+             f'height="{int(total_h*scale)}" viewBox="0 0 {W} {total_h}">',
+             f'<rect x="0" y="0" width="{W}" height="{total_h}" fill="#FFFFFF"/>']
+    for b in boxes:
+        if b["bg"]:
+            parts.append(f'<rect x="{b["x"]}" y="{b["y"]}" width="{b["w"]}" height="{b["h"]}" fill="{b["bg"]}" rx="4"/>')
+        if b["text"]:
+            parts.append(f'<text x="{b["x"] + 8}" y="{b["y"] + b["h"]/2 + 5}" font-family="sans-serif" '
+                         f'font-size="13" fill="#212121">{esc(b["text"])}</text>')
+        parts.append(f'<!-- {b["tag"]} -->')
+    parts.append("</svg>")
+    svg = "\n".join(parts)
+    refs_missing = []
+    raw = hits[0].read_text(encoding="utf-8", errors="ignore")
+    _, _, drawables = _res_values(root)
+    for ref in sorted(set(re.findall(r"@(string|color|drawable|mipmap)/([\w.]+)", raw))):
+        kind, name = ref
+        pool = strings if kind == "string" else colors if kind == "color" else drawables
+        if name not in pool:
+            refs_missing.append(f"@{kind}/{name}")
+    return {"layout": layout_name, "file": str(hits[0]), "svg": svg,
+            "boxes": len(boxes), "height_dp": total_h, "missing_refs": refs_missing}
+
 # ---------------------------------------------------------------- CLI
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="andforge", description="AndForge - lean modern Android IDE engine")
@@ -533,6 +865,9 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("build"); p.add_argument("project")
     p.add_argument("--gradle", action="store_true"); p.add_argument("--out")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("design"); p.add_argument("project")
+    p.add_argument("--layout"); p.add_argument("--spec"); p.add_argument("--out-name", default="activity_main")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("versions"); p.add_argument("--json", action="store_true")
     p = sub.add_parser("clean"); p.add_argument("project"); p.add_argument("--json", action="store_true")
@@ -559,6 +894,27 @@ def main(argv=None):
     elif a.cmd == "build":
         r = build_gradle(a.project) if a.gradle else build_fast(a.project, a.out)
         out(r, as_json, f"APK: {r.get('apk')} ({r.get('size_bytes', '?')} bytes) verified={r.get('signed_and_verified')}")
+    elif a.cmd == "design":
+        if a.spec:
+            spec = json.loads(Path(a.spec).read_text(encoding="utf-8"))
+            xml = design_generate(spec, a.out_name)
+            proj = Path(a.project)
+            res_hits = list(proj.rglob("res"))
+            layout_dir = (res_hits[0] / "layout") if res_hits else proj / "app/src/main/res/layout"
+            layout_dir.mkdir(parents=True, exist_ok=True)
+            target = layout_dir / f"{a.out_name}.xml"
+            target.write_text(xml, encoding="utf-8")
+            ET.fromstring(xml)
+            out({"layout_file": str(target), "xml": xml}, as_json, f"Layout written: {target}")
+        elif a.layout:
+            r = design_preview(a.project, a.layout)
+            svg_path = Path(a.project) / "build/andforge" / f"preview-{a.layout}.svg"
+            svg_path.parent.mkdir(parents=True, exist_ok=True)
+            svg_path.write_text(r.pop("svg"), encoding="utf-8")
+            r["svg_file"] = str(svg_path)
+            out(r, as_json, f"Preview: {r['svg_file']} boxes={r['boxes']} height_dp={r['height_dp']} missing_refs={r['missing_refs']}")
+        else:
+            raise SystemExit("error: design needs --layout NAME or --spec FILE")
     elif a.cmd == "versions":
         out({"andforge": VERSION, "modern_matrix": MATRIX, "androidide_frozen": ANDROIDIDE_FROZEN}, as_json)
     elif a.cmd == "clean":

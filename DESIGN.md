@@ -25,3 +25,13 @@ AndroidIDE froze at AGP 8.5.0 / Gradle 8.6 tooling / Kotlin 1.9.24 — AndForge 
 
 ## Commands
 new, doctor, check (lint AF1xx), index, logcat, build, versions, clean — all with --json.
+
+## v1.1 (28 Nov 2026) — closing the v1.0 gaps, same discipline
+Added without new dependencies and without vendoring anything into the repo:
+Kotlin fast builds (drives the installed kotlinc 2.4.21), local .jar/.aar
+dependencies from app/libs (AAR res/assets/R/jni handled), NDK JNI builds for
+arm64-v8a/armeabi-v7a/x86_64 (drives the installed NDK r27c LTS), and a UI
+designer (spec -> layout XML, layout -> SVG preview, AF110 reference lint).
+Toolchains are detected, never bundled. Selftest grew 38 -> 53 checks, each new
+capability proven by a real build (Kotlin APK verified; .so ELF machine =
+AArch64 asserted; designer output parsed and previewed).

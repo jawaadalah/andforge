@@ -3,7 +3,7 @@
   <h1>AndForge</h1>
   <p><b>The lean, modern Android IDE engine — scaffold, check, analyze and build real APKs from a phone, a terminal, or anywhere Python runs.</b></p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.1.0-0A1931?style=for-the-badge&labelColor=FF7A00" alt="version">
+    <img src="https://img.shields.io/badge/version-1.2.0-0A1931?style=for-the-badge&labelColor=FF7A00" alt="version">
     <img src="https://img.shields.io/badge/python-3.9+-0A1931?style=for-the-badge&labelColor=FF7A00" alt="python">
     <img src="https://img.shields.io/badge/license-MIT-0A1931?style=for-the-badge&labelColor=FF7A00" alt="license">
     <img src="https://img.shields.io/badge/By-Kontenlaris_Studio-0A1931?style=for-the-badge&labelColor=FF7A00" alt="by">
@@ -89,6 +89,21 @@ Missing/unparsable manifest, no launcher activity, targetSdk/compileSdk below
 the modern floor, missing namespace, outdated AGP, outdated Gradle wrapper,
 legacy `kotlin-android` plugin (AGP 9 has Kotlin built in), missing sources,
 and (v1.1) broken `@string`/`@color`/`@drawable` references in layouts (AF110).
+
+
+## Android app
+
+The IDE also ships as a real Android app — source in [`android-app/`](android-app/),
+APK attached to the v1.2.0 release. Pure Android framework, zero dependencies,
+fully offline, no permissions: project manager with in-app scaffolding (same
+templates and matrix as the engine), a syntax-highlighting editor, the AF101–AF110
+lint running on-device, a project indexer, a layout designer with native preview,
+and project ZIP export to `Download/AndForge`. It builds with the manual
+aapt2 → javac → d8 → zipalign → apksigner pipeline (`android-app/build.sh`) —
+57,853 bytes, package `id.andforge.app`, minSdk 26 / targetSdk 34.
+Compiling the final APK still happens through the engine (Termux/terminal),
+exactly like AndroidIDE's separate build-tools model; the app prepares
+everything and carries the commands.
 
 ## Quick start
 
